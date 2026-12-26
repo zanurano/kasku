@@ -1,0 +1,584 @@
+import 'package:intl/intl.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
+
+import '../models/budget_item.dart';
+import '../models/cash_category.dart';
+import '../models/cash_transaction.dart';
+import '../models/daily_balance.dart';
+import '../models/debt_record.dart';
+import '../models/report_summary.dart';
+import '../utils/formatters.dart';
+
+class DatabaseHelper {
+  static final DatabaseHelper instance = DatabaseHelper._();
+
+  Database? _database;
+  final String? _customPath;
+
+  DatabaseHelper._() : _customPath = null;
+
+  DatabaseHelper.withPath(String path) : _customPath = path;
+
+  static String formatDateKey(DateTime date) {
+    return DateFormat('yyyy-MM-dd').format(date);
+  }
+
+  static DateTime parseDateKey(String dateKey) {
+    return DateTime.parse(dateKey);
+  }
+
+  Future<String> getDatabaseFilePath() async {
+    if (_customPath != null) return _customPath;
+    final dbPath = await getDatabasesPath();
+    return p.join(dbPath, 'kasku.db');
+  }
+
+  Future<Database> get database async {
+    if (_database != null) return _database!;
+    _database = await _initDatabase();
+    return _database!;
+  }
+
+  Future<Database> _initDatabase() async {
+    final path = await getDatabaseFilePath();
+
+    return openDatabase(
+      path,
+      version: 4,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'lainnya',
+            transaction_at INTEGER NOT NULL,
+            raw_input TEXT,
+            created_at INTEGER NOT NULL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE INDEX idx_transactions_at ON transactions(transaction_at)
+        ''');
+
+        await db.execute('''
+          CREATE TABLE daily_balances (
+            date_key TEXT PRIMARY KEY,
+            opening_balance INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          )
+        ''');
+
+        await _ensureExtraTables(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        await _ensureExtraTables(db);
+        if (oldVersion < 3) {
+          await _ensureCategoryColumn(db);
+        }
+      },
+      onOpen: (db) async {
+        await _ensureExtraTables(db);
+        await _ensureCategoryColumn(db);
+      },
+    );
+  }
+
+  Future<void> _ensureExtraTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS debts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        debt_type TEXT NOT NULL,
+        person_name TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        description TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        is_paid INTEGER NOT NULL DEFAULT 0,
+        paid_at INTEGER,
+        transaction_id INTEGER
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS budgets (
+        category TEXT PRIMARY KEY,
+        monthly_limit INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> _ensureCategoryColumn(Database db) async {
+    final columns = await db.rawQuery('PRAGMA table_info(transactions)');
+    final hasCategory = columns.any((c) => c['name'] == 'category');
+    if (!hasCategory) {
+      await db.execute(
+        "ALTER TABLE transactions ADD COLUMN category TEXT NOT NULL DEFAULT 'lainnya'",
+      );
+    }
+  }
+
+  Future<void> checkpointAndClose() async {
+    final db = _database;
+    if (db != null) {
+      try {
+        await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
+      } catch (_) {
+        // Ignore if WAL is not enabled
+      }
+      await db.close();
+      _database = null;
+    }
+  }
+
+  Future<void> close() async {
+    final db = _database;
+    if (db != null) {
+      await db.close();
+      _database = null;
+    }
+  }
+
+  // --- Transactions ---
+
+  Future<int> insertTransaction(CashTransaction tx) async {
+    final db = await database;
+    return db.insert('transactions', tx.toMap());
+  }
+
+  Future<int> updateTransaction(CashTransaction tx) async {
+    if (tx.id == null) {
+      throw ArgumentError('Transaction id cannot be null for update');
+    }
+    final db = await database;
+    return db.update(
+      'transactions',
+      tx.toMap(),
+      where: 'id = ?',
+      whereArgs: [tx.id],
+    );
+  }
+
+  Future<int> deleteTransaction(int id) async {
+    final db = await database;
+    return db.delete('transactions', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<CashTransaction>> getTransactions({
+    DateTime? start,
+    DateTime? end,
+    TransactionType? type,
+    CashCategory? category,
+    String? query,
+    int? limit,
+  }) async {
+    final db = await database;
+    final whereClauses = <String>[];
+    final whereArgs = <Object?>[];
+
+    if (start != null) {
+      whereClauses.add('transaction_at >= ?');
+      whereArgs.add(start.millisecondsSinceEpoch);
+    }
+    if (end != null) {
+      whereClauses.add('transaction_at <= ?');
+      whereArgs.add(end.millisecondsSinceEpoch);
+    }
+    if (type != null) {
+      whereClauses.add('type = ?');
+      whereArgs.add(type.dbValue);
+    }
+    if (category != null) {
+      whereClauses.add('category = ?');
+      whereArgs.add(category.dbValue);
+    }
+    if (query != null && query.trim().isNotEmpty) {
+      whereClauses.add('LOWER(description) LIKE ?');
+      whereArgs.add('%${query.trim().toLowerCase()}%');
+    }
+
+    final rows = await db.query(
+      'transactions',
+      where: whereClauses.isEmpty ? null : whereClauses.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: 'transaction_at DESC, id DESC',
+      limit: limit,
+    );
+
+    return rows.map(CashTransaction.fromMap).toList();
+  }
+
+  // --- Daily Balances ---
+
+  Future<void> setOpeningBalance(DateTime date, int openingBalance) async {
+    final db = await database;
+    final dateKey = formatDateKey(date);
+    await db.insert(
+      'daily_balances',
+      {
+        'date_key': dateKey,
+        'opening_balance': openingBalance,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<int?> getManualOpeningBalance(String dateKey) async {
+    final db = await database;
+    final rows = await db.query(
+      'daily_balances',
+      where: 'date_key = ?',
+      whereArgs: [dateKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return (rows.first['opening_balance'] as num).toInt();
+  }
+
+  Future<DailyBalance> getDailyBalanceSummary(DateTime date) async {
+    final db = await database;
+    final dateKey = formatDateKey(date);
+    final dayStart = DateTime(date.year, date.month, date.day);
+    final dayEnd = DateTime(date.year, date.month, date.day, 23, 59, 59, 999);
+
+    final manualOpening = await getManualOpeningBalance(dateKey);
+    int openingBalance;
+    final bool isManualOpening = manualOpening != null;
+
+    if (manualOpening != null) {
+      openingBalance = manualOpening;
+    } else {
+      final prevManualRows = await db.query(
+        'daily_balances',
+        where: 'date_key < ?',
+        whereArgs: [dateKey],
+        orderBy: 'date_key DESC',
+        limit: 1,
+      );
+
+      int baseBalance = 0;
+      int fromMs = 0;
+
+      if (prevManualRows.isNotEmpty) {
+        final prevKey = prevManualRows.first['date_key'] as String;
+        baseBalance = (prevManualRows.first['opening_balance'] as num).toInt();
+        final prevDate = parseDateKey(prevKey);
+        fromMs = DateTime(prevDate.year, prevDate.month, prevDate.day)
+            .millisecondsSinceEpoch;
+      }
+
+      final carryRows = await db.rawQuery(
+        '''
+        SELECT
+          COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS inc,
+          COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS exp
+        FROM transactions
+        WHERE transaction_at >= ? AND transaction_at < ?
+        ''',
+        [fromMs, dayStart.millisecondsSinceEpoch],
+      );
+
+      final prevInc = (carryRows.first['inc'] as num).toInt();
+      final prevExp = (carryRows.first['exp'] as num).toInt();
+      openingBalance = baseBalance + prevInc - prevExp;
+    }
+
+    final todayRows = await db.rawQuery(
+      '''
+      SELECT
+        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS inc,
+        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS exp
+      FROM transactions
+      WHERE transaction_at >= ? AND transaction_at <= ?
+      ''',
+      [dayStart.millisecondsSinceEpoch, dayEnd.millisecondsSinceEpoch],
+    );
+
+    final totalIncome = (todayRows.first['inc'] as num).toInt();
+    final totalExpense = (todayRows.first['exp'] as num).toInt();
+
+    return DailyBalance(
+      dateKey: dateKey,
+      openingBalance: openingBalance,
+      totalIncome: totalIncome,
+      totalExpense: totalExpense,
+      isManualOpening: isManualOpening,
+    );
+  }
+
+  // --- Reports & Insights ---
+
+  Future<List<PeriodReportSummary>> getDailyReports({int limit = 30}) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        strftime('%Y-%m-%d', transaction_at / 1000, 'unixepoch', 'localtime') AS period_key,
+        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expense,
+        COUNT(*) AS tx_count
+      FROM transactions
+      GROUP BY period_key
+      ORDER BY period_key DESC
+      LIMIT ?
+      ''',
+      [limit],
+    );
+
+    final results = <PeriodReportSummary>[];
+    for (final row in rows) {
+      final key = row['period_key'] as String;
+      final date = parseDateKey(key);
+      final balance = await getDailyBalanceSummary(date);
+      results.add(
+        PeriodReportSummary(
+          periodKey: key,
+          label: AppFormatters.formatDateOnly(date),
+          totalIncome: (row['total_income'] as num).toInt(),
+          totalExpense: (row['total_expense'] as num).toInt(),
+          transactionCount: (row['tx_count'] as num).toInt(),
+          openingBalance: balance.openingBalance,
+          closingBalance: balance.closingBalance,
+        ),
+      );
+    }
+    return results;
+  }
+
+  Future<List<PeriodReportSummary>> getMonthlyReports({int? year}) async {
+    final db = await database;
+    final whereClause = year != null
+        ? "WHERE strftime('%Y', transaction_at / 1000, 'unixepoch', 'localtime') = ?"
+        : '';
+    final args = year != null ? [year.toString()] : <Object?>[];
+
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        strftime('%Y-%m', transaction_at / 1000, 'unixepoch', 'localtime') AS period_key,
+        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expense,
+        COUNT(*) AS tx_count
+      FROM transactions
+      $whereClause
+      GROUP BY period_key
+      ORDER BY period_key DESC
+      ''',
+      args,
+    );
+
+    return rows.map((row) {
+      final key = row['period_key'] as String;
+      final parts = key.split('-');
+      final dt = DateTime(int.parse(parts[0]), int.parse(parts[1]));
+      return PeriodReportSummary(
+        periodKey: key,
+        label: AppFormatters.formatMonthYear(dt),
+        totalIncome: (row['total_income'] as num).toInt(),
+        totalExpense: (row['total_expense'] as num).toInt(),
+        transactionCount: (row['tx_count'] as num).toInt(),
+      );
+    }).toList();
+  }
+
+  Future<List<PeriodReportSummary>> getYearlyReports() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        strftime('%Y', transaction_at / 1000, 'unixepoch', 'localtime') AS period_key,
+        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expense,
+        COUNT(*) AS tx_count
+      FROM transactions
+      GROUP BY period_key
+      ORDER BY period_key DESC
+      ''',
+    );
+
+    return rows.map((row) {
+      final key = row['period_key'] as String;
+      return PeriodReportSummary(
+        periodKey: key,
+        label: 'Tahun $key',
+        totalIncome: (row['total_income'] as num).toInt(),
+        totalExpense: (row['total_expense'] as num).toInt(),
+        transactionCount: (row['tx_count'] as num).toInt(),
+      );
+    }).toList();
+  }
+
+  Future<Map<CashCategory, int>> getExpenseTotalsByCategory() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT category, COALESCE(SUM(amount), 0) AS total
+      FROM transactions
+      WHERE type = 'expense'
+      GROUP BY category
+      ORDER BY total DESC
+      ''',
+    );
+    final result = <CashCategory, int>{};
+    for (final row in rows) {
+      final cat = CashCategory.fromDb(row['category'] as String?);
+      result[cat] = (row['total'] as num).toInt();
+    }
+    return result;
+  }
+
+  // --- Debts (Hutang & Piutang) ---
+
+  Future<int> insertDebt(DebtRecord debt) async {
+    final db = await database;
+    return db.insert('debts', debt.toMap());
+  }
+
+  Future<int> updateDebt(DebtRecord debt) async {
+    if (debt.id == null) {
+      throw ArgumentError('Debt id cannot be null for update');
+    }
+    final db = await database;
+    return db.update(
+      'debts',
+      debt.toMap(),
+      where: 'id = ?',
+      whereArgs: [debt.id],
+    );
+  }
+
+  Future<int> deleteDebt(int id) async {
+    final db = await database;
+    return db.delete('debts', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<DebtRecord>> getDebts({
+    DebtType? debtType,
+    bool? isPaid,
+  }) async {
+    final db = await database;
+    final whereClauses = <String>[];
+    final whereArgs = <Object?>[];
+
+    if (debtType != null) {
+      whereClauses.add('debt_type = ?');
+      whereArgs.add(debtType.dbValue);
+    }
+    if (isPaid != null) {
+      whereClauses.add('is_paid = ?');
+      whereArgs.add(isPaid ? 1 : 0);
+    }
+
+    final rows = await db.query(
+      'debts',
+      where: whereClauses.isEmpty ? null : whereClauses.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: 'is_paid ASC, created_at DESC, id DESC',
+    );
+    return rows.map(DebtRecord.fromMap).toList();
+  }
+
+  // --- Budgets (Anggaran Bulanan) ---
+
+  Future<void> setBudget(CashCategory category, int monthlyLimit) async {
+    final db = await database;
+    await db.insert(
+      'budgets',
+      {
+        'category': category.dbValue,
+        'monthly_limit': monthlyLimit,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> deleteBudget(CashCategory category) async {
+    final db = await database;
+    await db.delete(
+      'budgets',
+      where: 'category = ?',
+      whereArgs: [category.dbValue],
+    );
+  }
+
+  Future<List<BudgetItem>> getBudgetsForMonth(DateTime month) async {
+    final db = await database;
+    final budgetRows = await db.query('budgets');
+    if (budgetRows.isEmpty) return [];
+
+    final start = DateTime(month.year, month.month, 1).millisecondsSinceEpoch;
+    final end = DateTime(month.year, month.month + 1, 0, 23, 59, 59, 999)
+        .millisecondsSinceEpoch;
+
+    final spentRows = await db.rawQuery(
+      '''
+      SELECT category, COALESCE(SUM(amount), 0) AS total
+      FROM transactions
+      WHERE type = 'expense' AND transaction_at >= ? AND transaction_at <= ?
+      GROUP BY category
+      ''',
+      [start, end],
+    );
+
+    final spentMap = <CashCategory, int>{};
+    for (final row in spentRows) {
+      final cat = CashCategory.fromDb(row['category'] as String?);
+      spentMap[cat] = (row['total'] as num).toInt();
+    }
+
+    final items = budgetRows.map((row) {
+      final cat = CashCategory.fromDb(row['category'] as String?);
+      final limit = (row['monthly_limit'] as num).toInt();
+      return BudgetItem(
+        category: cat,
+        monthlyLimit: limit,
+        spentThisMonth: spentMap[cat] ?? 0,
+      );
+    }).toList();
+
+    items.sort((a, b) => b.ratio.compareTo(a.ratio));
+    return items;
+  }
+
+  // --- Settings & Clear ---
+
+  Future<String?> getSetting(String key) async {
+    final db = await database;
+    final rows = await db.query(
+      'app_settings',
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String;
+  }
+
+  Future<void> setSetting(String key, String value) async {
+    final db = await database;
+    await db.insert(
+      'app_settings',
+      {'key': key, 'value': value},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> clearAllData() async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('transactions');
+      await txn.delete('daily_balances');
+      await txn.delete('debts');
+    });
+  }
+}
