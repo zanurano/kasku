@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
@@ -10,7 +12,35 @@ import '../models/debt_record.dart';
 import '../models/report_summary.dart';
 import '../utils/formatters.dart';
 
+/// File restore bukan backup Kasku yang bisa dipakai.
+class InvalidBackupException implements Exception {
+  const InvalidBackupException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class DatabaseHelper {
+  static const int schemaVersion = 5;
+
+  /// Kolom yang wajib ada di backup. Tabel bertanda opsional belum ada di
+  /// skema lama dan akan dibuat saat migrasi.
+  static const Map<String, (bool, List<String>)> _backupTables = {
+    'transactions': (
+      true,
+      ['id', 'type', 'amount', 'description', 'transaction_at', 'created_at'],
+    ),
+    'daily_balances': (true, ['date_key', 'opening_balance', 'updated_at']),
+    'app_settings': (false, ['key', 'value']),
+    'debts': (
+      false,
+      ['id', 'debt_type', 'person_name', 'amount', 'created_at', 'is_paid'],
+    ),
+    'budgets': (false, ['category', 'monthly_limit']),
+  };
+
   static final DatabaseHelper instance = DatabaseHelper._();
 
   Database? _database;
@@ -43,9 +73,15 @@ class DatabaseHelper {
   Future<Database> _initDatabase() async {
     final path = await getDatabaseFilePath();
 
+    // Aplikasi mati di tengah restore: kembalikan database yang lama.
+    final previous = File('$path.bak');
+    if (!await File(path).exists() && await previous.exists()) {
+      await previous.rename(path);
+    }
+
     return openDatabase(
       path,
-      version: 5,
+      version: schemaVersion,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE transactions (
@@ -171,6 +207,72 @@ class DatabaseHelper {
       }
       await db.close();
       _database = null;
+    }
+  }
+
+  /// Mengganti database aktif dengan [sourcePath]. Bila file itu tidak valid
+  /// atau gagal dibuka/dimigrasi, database lama dipakai kembali.
+  Future<void> replaceWith(String sourcePath) async {
+    await _validateBackup(sourcePath);
+    await checkpointAndClose();
+
+    final path = await getDatabaseFilePath();
+    final previous = File('$path.bak');
+    if (await previous.exists()) await previous.delete();
+    if (await File(path).exists()) await File(path).rename(previous.path);
+    for (final suffix in ['-wal', '-shm', '-journal']) {
+      final sidecar = File('$path$suffix');
+      if (await sidecar.exists()) await sidecar.delete();
+    }
+
+    try {
+      await File(sourcePath).rename(path);
+      await database;
+    } catch (_) {
+      await close();
+      if (await File(path).exists()) await File(path).delete();
+      if (await previous.exists()) await previous.rename(path);
+      throw const InvalidBackupException(
+        'Backup gagal dibuka. Data lama tetap dipakai.',
+      );
+    }
+    if (await previous.exists()) await previous.delete();
+  }
+
+  Future<void> _validateBackup(String path) async {
+    const invalid = InvalidBackupException(
+      'File bukan backup Kasku yang utuh. Data tidak diubah.',
+    );
+    Database? db;
+    try {
+      db = await openDatabase(path, singleInstance: false);
+      final check = await db.rawQuery('PRAGMA integrity_check');
+      if (check.first.values.first != 'ok') throw invalid;
+
+      final version = await db.getVersion();
+      if (version > schemaVersion) {
+        throw const InvalidBackupException(
+          'Backup dibuat oleh Kasku yang lebih baru. Perbarui aplikasi dulu.',
+        );
+      }
+      if (version < 1) throw invalid;
+
+      for (final entry in _backupTables.entries) {
+        final (required, columns) = entry.value;
+        final found = {
+          for (final row
+              in await db.rawQuery('PRAGMA table_info(${entry.key})'))
+            row['name'],
+        };
+        if (found.isEmpty && !required) continue;
+        if (!found.containsAll(columns)) throw invalid;
+      }
+    } on InvalidBackupException {
+      rethrow;
+    } catch (_) {
+      throw invalid;
+    } finally {
+      await db?.close();
     }
   }
 

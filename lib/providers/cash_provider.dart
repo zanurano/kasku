@@ -113,6 +113,8 @@ class CashProvider extends ChangeNotifier {
     final saved = await _db.getSetting('profile_name');
     if (saved != null && saved.trim().isNotEmpty) {
       _profileName = saved.trim();
+    } else {
+      _profileName = 'Kas Pribadi';
     }
     final promptDone = await _db.getSetting('initial_balance_prompt_done');
     _hasCompletedInitialBalanceSetup = promptDone == 'true';
@@ -268,8 +270,15 @@ class CashProvider extends ChangeNotifier {
   }
 
   Future<bool> restoreDatabase() async {
+    // PIN milik perangkat ini tidak boleh diganti isi backup: pengguna bisa
+    // terkunci oleh PIN lama yang sudah dilupakan.
+    final pinHash = _pinEnabled ? _pinHash : null;
     final restored = await BackupReminderService.restoreDatabase(_db);
     if (restored) {
+      if (pinHash != null) {
+        await _db.setSetting('pin_hash', pinHash);
+        await _db.setSetting('pin_enabled', 'true');
+      }
       await loadAll();
     }
     return restored;
