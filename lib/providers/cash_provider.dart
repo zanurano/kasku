@@ -34,6 +34,7 @@ class CashProvider extends ChangeNotifier {
   bool _pinEnabled = false;
   String? _pinHash;
   bool _isLocked = false;
+  bool _profileLoaded = false;
   bool _reminderEnabled = false;
   int _reminderHour = 20;
   int _reminderMinute = 0;
@@ -129,9 +130,11 @@ class CashProvider extends ChangeNotifier {
     final savedPinHash = await _db.getSetting('pin_hash');
     _pinEnabled = pinFlag == 'true' && savedPinHash != null && savedPinHash.isNotEmpty;
     _pinHash = savedPinHash;
-    if (_pinEnabled && !_isLocked && _isLoading) {
+    // Kunci hanya saat aplikasi baru dibuka, bukan setiap data dimuat ulang.
+    if (_pinEnabled && !_profileLoaded) {
       _isLocked = true;
     }
+    _profileLoaded = true;
 
     final remFlag = await _db.getSetting('reminder_enabled');
     final remHour = int.tryParse(await _db.getSetting('reminder_hour') ?? '');
