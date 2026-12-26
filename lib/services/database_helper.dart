@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
@@ -10,7 +12,35 @@ import '../models/debt_record.dart';
 import '../models/report_summary.dart';
 import '../utils/formatters.dart';
 
+/// File restore bukan backup Kasku yang bisa dipakai.
+class InvalidBackupException implements Exception {
+  const InvalidBackupException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class DatabaseHelper {
+  static const int schemaVersion = 5;
+
+  /// Kolom yang wajib ada di backup. Tabel bertanda opsional belum ada di
+  /// skema lama dan akan dibuat saat migrasi.
+  static const Map<String, (bool, List<String>)> _backupTables = {
+    'transactions': (
+      true,
+      ['id', 'type', 'amount', 'description', 'transaction_at', 'created_at'],
+    ),
+    'daily_balances': (true, ['date_key', 'opening_balance', 'updated_at']),
+    'app_settings': (false, ['key', 'value']),
+    'debts': (
+      false,
+      ['id', 'debt_type', 'person_name', 'amount', 'created_at', 'is_paid'],
+    ),
+    'budgets': (false, ['category', 'monthly_limit']),
+  };
+
   static final DatabaseHelper instance = DatabaseHelper._();
 
   Database? _database;
@@ -43,9 +73,15 @@ class DatabaseHelper {
   Future<Database> _initDatabase() async {
     final path = await getDatabaseFilePath();
 
+    // Aplikasi mati di tengah restore: kembalikan database yang lama.
+    final previous = File('$path.bak');
+    if (!await File(path).exists() && await previous.exists()) {
+      await previous.rename(path);
+    }
+
     return openDatabase(
       path,
-      version: 4,
+      version: schemaVersion,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE transactions (
@@ -79,10 +115,15 @@ class DatabaseHelper {
         if (oldVersion < 3) {
           await _ensureCategoryColumn(db);
         }
+        if (oldVersion < 5) {
+          await _ensureSettlementColumn(db);
+          await _moveSettlementLinks(db);
+        }
       },
       onOpen: (db) async {
         await _ensureExtraTables(db);
         await _ensureCategoryColumn(db);
+        await _ensureSettlementColumn(db);
       },
     );
   }
@@ -105,7 +146,8 @@ class DatabaseHelper {
         created_at INTEGER NOT NULL,
         is_paid INTEGER NOT NULL DEFAULT 0,
         paid_at INTEGER,
-        transaction_id INTEGER
+        transaction_id INTEGER,
+        settlement_transaction_id INTEGER
       )
     ''');
 
@@ -127,6 +169,34 @@ class DatabaseHelper {
     }
   }
 
+  Future<void> _ensureSettlementColumn(Database db) async {
+    final columns = await db.rawQuery('PRAGMA table_info(debts)');
+    if (!columns.any((c) => c['name'] == 'settlement_transaction_id')) {
+      await db.execute(
+        'ALTER TABLE debts ADD COLUMN settlement_transaction_id INTEGER',
+      );
+    }
+  }
+
+  /// Sampai skema v4, pelunasan menimpa `transaction_id`. Pindahkan tautan itu
+  /// ke kolomnya sendiri. Transaksi pelunasan dikenali dari arahnya (kebalikan
+  /// transaksi awal) ditambah keterangan bawaan atau waktu yang sama dengan
+  /// `paid_at`. Tautan awal yang sudah tertimpa tidak bisa dipulihkan.
+  Future<void> _moveSettlementLinks(Database db) async {
+    await db.execute('''
+      UPDATE debts
+      SET settlement_transaction_id = transaction_id, transaction_id = NULL
+      WHERE is_paid = 1 AND EXISTS (
+        SELECT 1 FROM transactions t
+        WHERE t.id = debts.transaction_id
+          AND t.type = CASE debts.debt_type
+                WHEN 'hutang' THEN 'expense' ELSE 'income' END
+          AND (t.description LIKE 'Pelunasan%'
+               OR ABS(t.transaction_at - debts.paid_at) < 60000)
+      )
+    ''');
+  }
+
   Future<void> checkpointAndClose() async {
     final db = _database;
     if (db != null) {
@@ -137,6 +207,72 @@ class DatabaseHelper {
       }
       await db.close();
       _database = null;
+    }
+  }
+
+  /// Mengganti database aktif dengan [sourcePath]. Bila file itu tidak valid
+  /// atau gagal dibuka/dimigrasi, database lama dipakai kembali.
+  Future<void> replaceWith(String sourcePath) async {
+    await _validateBackup(sourcePath);
+    await checkpointAndClose();
+
+    final path = await getDatabaseFilePath();
+    final previous = File('$path.bak');
+    if (await previous.exists()) await previous.delete();
+    if (await File(path).exists()) await File(path).rename(previous.path);
+    for (final suffix in ['-wal', '-shm', '-journal']) {
+      final sidecar = File('$path$suffix');
+      if (await sidecar.exists()) await sidecar.delete();
+    }
+
+    try {
+      await File(sourcePath).rename(path);
+      await database;
+    } catch (_) {
+      await close();
+      if (await File(path).exists()) await File(path).delete();
+      if (await previous.exists()) await previous.rename(path);
+      throw const InvalidBackupException(
+        'Backup gagal dibuka. Data lama tetap dipakai.',
+      );
+    }
+    if (await previous.exists()) await previous.delete();
+  }
+
+  Future<void> _validateBackup(String path) async {
+    const invalid = InvalidBackupException(
+      'File bukan backup Kasku yang utuh. Data tidak diubah.',
+    );
+    Database? db;
+    try {
+      db = await openDatabase(path, singleInstance: false);
+      final check = await db.rawQuery('PRAGMA integrity_check');
+      if (check.first.values.first != 'ok') throw invalid;
+
+      final version = await db.getVersion();
+      if (version > schemaVersion) {
+        throw const InvalidBackupException(
+          'Backup dibuat oleh Kasku yang lebih baru. Perbarui aplikasi dulu.',
+        );
+      }
+      if (version < 1) throw invalid;
+
+      for (final entry in _backupTables.entries) {
+        final (required, columns) = entry.value;
+        final found = {
+          for (final row
+              in await db.rawQuery('PRAGMA table_info(${entry.key})'))
+            row['name'],
+        };
+        if (found.isEmpty && !required) continue;
+        if (!found.containsAll(columns)) throw invalid;
+      }
+    } on InvalidBackupException {
+      rethrow;
+    } catch (_) {
+      throw invalid;
+    } finally {
+      await db?.close();
     }
   }
 
@@ -155,22 +291,48 @@ class DatabaseHelper {
     return db.insert('transactions', tx.toMap());
   }
 
+  /// Nominal hutang/piutang yang belum lunas mengikuti transaksi awalnya.
   Future<int> updateTransaction(CashTransaction tx) async {
     if (tx.id == null) {
       throw ArgumentError('Transaction id cannot be null for update');
     }
     final db = await database;
-    return db.update(
-      'transactions',
-      tx.toMap(),
-      where: 'id = ?',
-      whereArgs: [tx.id],
-    );
+    return db.transaction((txn) async {
+      final count = await txn.update(
+        'transactions',
+        tx.toMap(),
+        where: 'id = ?',
+        whereArgs: [tx.id],
+      );
+      await txn.update(
+        'debts',
+        {'amount': tx.amount},
+        where: 'transaction_id = ? AND is_paid = 0',
+        whereArgs: [tx.id],
+      );
+      return count;
+    });
   }
 
+  /// Menghapus transaksi pelunasan membuat hutangnya belum lunas lagi.
+  /// Menghapus transaksi awal hanya melepas tautan: catatan hutang tetap ada.
   Future<int> deleteTransaction(int id) async {
     final db = await database;
-    return db.delete('transactions', where: 'id = ?', whereArgs: [id]);
+    return db.transaction((txn) async {
+      await txn.update(
+        'debts',
+        {'transaction_id': null},
+        where: 'transaction_id = ?',
+        whereArgs: [id],
+      );
+      await txn.update(
+        'debts',
+        {'is_paid': 0, 'paid_at': null, 'settlement_transaction_id': null},
+        where: 'settlement_transaction_id = ?',
+        whereArgs: [id],
+      );
+      return txn.delete('transactions', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   Future<List<CashTransaction>> getTransactions({
@@ -442,6 +604,51 @@ class DatabaseHelper {
   Future<int> insertDebt(DebtRecord debt) async {
     final db = await database;
     return db.insert('debts', debt.toMap());
+  }
+
+  /// Menyimpan transaksi beserta hutang/piutangnya; keduanya atau tidak sama
+  /// sekali.
+  Future<void> insertTransactionWithDebt(
+    CashTransaction tx,
+    DebtRecord debt,
+  ) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final txId = await txn.insert('transactions', tx.toMap());
+      await txn.insert('debts', debt.copyWith(transactionId: txId).toMap());
+    });
+  }
+
+  /// Menandai lunas, dengan [settlement] sebagai transaksi kas bila diberikan.
+  /// Status dibaca ulang di dalam transaksi database supaya ketukan ganda tidak
+  /// mencatat pelunasan dua kali.
+  Future<void> settleDebt(
+    int debtId, {
+    required DateTime paidAt,
+    CashTransaction? settlement,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final unpaid = await txn.query(
+        'debts',
+        where: 'id = ? AND is_paid = 0',
+        whereArgs: [debtId],
+      );
+      if (unpaid.isEmpty) return;
+      final settlementId = settlement == null
+          ? null
+          : await txn.insert('transactions', settlement.toMap());
+      await txn.update(
+        'debts',
+        {
+          'is_paid': 1,
+          'paid_at': paidAt.millisecondsSinceEpoch,
+          'settlement_transaction_id': settlementId,
+        },
+        where: 'id = ?',
+        whereArgs: [debtId],
+      );
+    });
   }
 
   Future<int> updateDebt(DebtRecord debt) async {

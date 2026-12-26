@@ -34,6 +34,7 @@ class CashProvider extends ChangeNotifier {
   bool _pinEnabled = false;
   String? _pinHash;
   bool _isLocked = false;
+  bool _profileLoaded = false;
   bool _reminderEnabled = false;
   int _reminderHour = 20;
   int _reminderMinute = 0;
@@ -108,10 +109,32 @@ class CashProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Dipanggil sekali saat aplikasi dibuka.
+  Future<void> start() async {
+    await loadAll();
+    await _rescheduleReminder();
+  }
+
+  /// Alarm Android hilang bila aplikasi dihentikan paksa atau datanya berasal
+  /// dari versi lama, jadi dipasang ulang dari setelan tersimpan.
+  Future<void> _rescheduleReminder() async {
+    if (!_reminderEnabled) return;
+    try {
+      await BackupReminderService.rescheduleDailyReminder(
+        hour: _reminderHour,
+        minute: _reminderMinute,
+      );
+    } catch (_) {
+      // Aplikasi tetap bisa dipakai tanpa pengingat.
+    }
+  }
+
   Future<void> loadProfile() async {
     final saved = await _db.getSetting('profile_name');
     if (saved != null && saved.trim().isNotEmpty) {
       _profileName = saved.trim();
+    } else {
+      _profileName = 'Kas Pribadi';
     }
     final promptDone = await _db.getSetting('initial_balance_prompt_done');
     _hasCompletedInitialBalanceSetup = promptDone == 'true';
@@ -129,9 +152,11 @@ class CashProvider extends ChangeNotifier {
     final savedPinHash = await _db.getSetting('pin_hash');
     _pinEnabled = pinFlag == 'true' && savedPinHash != null && savedPinHash.isNotEmpty;
     _pinHash = savedPinHash;
-    if (_pinEnabled && !_isLocked && _isLoading) {
+    // Kunci hanya saat aplikasi baru dibuka, bukan setiap data dimuat ulang.
+    if (_pinEnabled && !_profileLoaded) {
       _isLocked = true;
     }
+    _profileLoaded = true;
 
     final remFlag = await _db.getSetting('reminder_enabled');
     final remHour = int.tryParse(await _db.getSetting('reminder_hour') ?? '');
@@ -265,9 +290,22 @@ class CashProvider extends ChangeNotifier {
   }
 
   Future<bool> restoreDatabase() async {
+    // PIN milik perangkat ini tidak boleh diganti isi backup: pengguna bisa
+    // terkunci oleh PIN lama yang sudah dilupakan.
+    final pinHash = _pinEnabled ? _pinHash : null;
     final restored = await BackupReminderService.restoreDatabase(_db);
     if (restored) {
+      if (pinHash != null) {
+        await _db.setSetting('pin_hash', pinHash);
+        await _db.setSetting('pin_enabled', 'true');
+      }
       await loadAll();
+      // Setelan pengingat ikut dipulihkan; samakan alarm sistemnya.
+      await setReminder(
+        enabled: _reminderEnabled,
+        hour: _reminderHour,
+        minute: _reminderMinute,
+      );
     }
     return restored;
   }
@@ -349,16 +387,17 @@ class CashProvider extends ChangeNotifier {
     DebtType? debtType,
     String? debtPersonName,
   }) async {
-    final txId = await _db.insertTransaction(tx);
-    if (debtType != null) {
-      await _db.insertDebt(
+    if (debtType == null) {
+      await _db.insertTransaction(tx);
+    } else {
+      await _db.insertTransactionWithDebt(
+        tx,
         DebtRecord(
           debtType: debtType,
           personName: debtPersonName ?? 'Teman',
           amount: tx.amount,
           description: tx.description,
           createdAt: tx.transactionAt,
-          transactionId: txId,
         ),
       );
     }
@@ -383,12 +422,13 @@ class CashProvider extends ChangeNotifier {
   // --- Debt Management ---
 
   Future<void> addDebt(DebtRecord debt, {bool recordTransaction = false}) async {
-    int? txId;
-    if (recordTransaction) {
+    if (!recordTransaction) {
+      await _db.insertDebt(debt);
+    } else {
       final type = debt.debtType == DebtType.hutang
           ? TransactionType.income
           : TransactionType.expense;
-      txId = await _db.insertTransaction(
+      await _db.insertTransactionWithDebt(
         CashTransaction(
           type: type,
           amount: debt.amount,
@@ -398,9 +438,9 @@ class CashProvider extends ChangeNotifier {
               : '${debt.debtType == DebtType.hutang ? "Pinjam dari" : "Dipinjam"} ${debt.personName}',
           transactionAt: debt.createdAt,
         ),
+        debt,
       );
     }
-    await _db.insertDebt(debt.copyWith(transactionId: txId));
     await loadAll();
   }
 
@@ -410,32 +450,25 @@ class CashProvider extends ChangeNotifier {
   }) async {
     if (debt.id == null || debt.isPaid) return;
 
-    int? txId = debt.transactionId;
+    final now = DateTime.now();
+    CashTransaction? settlement;
     if (createSettlementTransaction) {
       // Paying my hutang -> EXPENSE; friend paying my piutang -> INCOME
       final txType = debt.debtType == DebtType.hutang
           ? TransactionType.expense
           : TransactionType.income;
-      txId = await _db.insertTransaction(
-        CashTransaction(
-          type: txType,
-          amount: debt.amount,
-          category: CashCategory.hutangPiutang,
-          description: debt.debtType == DebtType.hutang
-              ? 'Pelunasan hutang ke ${debt.personName}'
-              : 'Pelunasan piutang dari ${debt.personName}',
-          transactionAt: DateTime.now(),
-        ),
+      settlement = CashTransaction(
+        type: txType,
+        amount: debt.amount,
+        category: CashCategory.hutangPiutang,
+        description: debt.debtType == DebtType.hutang
+            ? 'Pelunasan hutang ke ${debt.personName}'
+            : 'Pelunasan piutang dari ${debt.personName}',
+        transactionAt: now,
       );
     }
 
-    await _db.updateDebt(
-      debt.copyWith(
-        isPaid: true,
-        paidAt: DateTime.now(),
-        transactionId: txId,
-      ),
-    );
+    await _db.settleDebt(debt.id!, paidAt: now, settlement: settlement);
     await loadAll();
   }
 

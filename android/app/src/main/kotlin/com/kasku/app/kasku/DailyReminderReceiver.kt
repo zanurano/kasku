@@ -57,8 +57,21 @@ class DailyReminderReceiver : BroadcastReceiver() {
 
     companion object {
         private const val REQUEST_CODE = 2001
+        private const val PREFS = "kasku_reminder"
+
+        // Alarm hilang saat HP dimatikan; jamnya disimpan agar BootReceiver
+        // bisa memasangnya lagi tanpa menjalankan Flutter.
+        fun restore(context: Context) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (!prefs.contains("hour")) return
+            scheduleNext(context, prefs.getInt("hour", 20), prefs.getInt("minute", 0))
+        }
 
         fun scheduleNext(context: Context, hour: Int, minute: Int) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putInt("hour", hour)
+                .putInt("minute", minute)
+                .apply()
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(context, DailyReminderReceiver::class.java).apply {
                 putExtra("hour", hour)
@@ -97,6 +110,7 @@ class DailyReminderReceiver : BroadcastReceiver() {
         }
 
         fun cancel(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(context, DailyReminderReceiver::class.java)
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

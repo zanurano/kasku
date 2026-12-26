@@ -28,7 +28,7 @@ class KaskuApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => CashProvider()..loadAll()),
+        ChangeNotifierProvider(create: (_) => CashProvider()..start()),
         ChangeNotifierProvider(create: (_) => VoiceService()),
       ],
       child: Consumer<CashProvider>(
