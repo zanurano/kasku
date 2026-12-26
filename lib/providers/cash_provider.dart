@@ -352,16 +352,17 @@ class CashProvider extends ChangeNotifier {
     DebtType? debtType,
     String? debtPersonName,
   }) async {
-    final txId = await _db.insertTransaction(tx);
-    if (debtType != null) {
-      await _db.insertDebt(
+    if (debtType == null) {
+      await _db.insertTransaction(tx);
+    } else {
+      await _db.insertTransactionWithDebt(
+        tx,
         DebtRecord(
           debtType: debtType,
           personName: debtPersonName ?? 'Teman',
           amount: tx.amount,
           description: tx.description,
           createdAt: tx.transactionAt,
-          transactionId: txId,
         ),
       );
     }
@@ -386,12 +387,13 @@ class CashProvider extends ChangeNotifier {
   // --- Debt Management ---
 
   Future<void> addDebt(DebtRecord debt, {bool recordTransaction = false}) async {
-    int? txId;
-    if (recordTransaction) {
+    if (!recordTransaction) {
+      await _db.insertDebt(debt);
+    } else {
       final type = debt.debtType == DebtType.hutang
           ? TransactionType.income
           : TransactionType.expense;
-      txId = await _db.insertTransaction(
+      await _db.insertTransactionWithDebt(
         CashTransaction(
           type: type,
           amount: debt.amount,
@@ -401,9 +403,9 @@ class CashProvider extends ChangeNotifier {
               : '${debt.debtType == DebtType.hutang ? "Pinjam dari" : "Dipinjam"} ${debt.personName}',
           transactionAt: debt.createdAt,
         ),
+        debt,
       );
     }
-    await _db.insertDebt(debt.copyWith(transactionId: txId));
     await loadAll();
   }
 
@@ -413,32 +415,25 @@ class CashProvider extends ChangeNotifier {
   }) async {
     if (debt.id == null || debt.isPaid) return;
 
-    int? txId = debt.transactionId;
+    final now = DateTime.now();
+    CashTransaction? settlement;
     if (createSettlementTransaction) {
       // Paying my hutang -> EXPENSE; friend paying my piutang -> INCOME
       final txType = debt.debtType == DebtType.hutang
           ? TransactionType.expense
           : TransactionType.income;
-      txId = await _db.insertTransaction(
-        CashTransaction(
-          type: txType,
-          amount: debt.amount,
-          category: CashCategory.hutangPiutang,
-          description: debt.debtType == DebtType.hutang
-              ? 'Pelunasan hutang ke ${debt.personName}'
-              : 'Pelunasan piutang dari ${debt.personName}',
-          transactionAt: DateTime.now(),
-        ),
+      settlement = CashTransaction(
+        type: txType,
+        amount: debt.amount,
+        category: CashCategory.hutangPiutang,
+        description: debt.debtType == DebtType.hutang
+            ? 'Pelunasan hutang ke ${debt.personName}'
+            : 'Pelunasan piutang dari ${debt.personName}',
+        transactionAt: now,
       );
     }
 
-    await _db.updateDebt(
-      debt.copyWith(
-        isPaid: true,
-        paidAt: DateTime.now(),
-        transactionId: txId,
-      ),
-    );
+    await _db.settleDebt(debt.id!, paidAt: now, settlement: settlement);
     await loadAll();
   }
 

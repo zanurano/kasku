@@ -22,7 +22,11 @@ class DebtRecord {
   final DateTime createdAt;
   final bool isPaid;
   final DateTime? paidAt;
+  /// Transaksi saat hutang/piutang dicatat.
   final int? transactionId;
+
+  /// Transaksi pelunasan, bila dicatat ke kas.
+  final int? settlementTransactionId;
 
   const DebtRecord({
     this.id,
@@ -34,6 +38,7 @@ class DebtRecord {
     this.isPaid = false,
     this.paidAt,
     this.transactionId,
+    this.settlementTransactionId,
   });
 
   DebtRecord copyWith({
@@ -46,6 +51,7 @@ class DebtRecord {
     bool? isPaid,
     DateTime? paidAt,
     int? transactionId,
+    int? settlementTransactionId,
   }) {
     return DebtRecord(
       id: id ?? this.id,
@@ -57,6 +63,8 @@ class DebtRecord {
       isPaid: isPaid ?? this.isPaid,
       paidAt: paidAt ?? this.paidAt,
       transactionId: transactionId ?? this.transactionId,
+      settlementTransactionId:
+          settlementTransactionId ?? this.settlementTransactionId,
     );
   }
 
@@ -71,6 +79,7 @@ class DebtRecord {
       'is_paid': isPaid ? 1 : 0,
       'paid_at': paidAt?.millisecondsSinceEpoch,
       'transaction_id': transactionId,
+      'settlement_transaction_id': settlementTransactionId,
     };
   }
 
@@ -89,6 +98,7 @@ class DebtRecord {
           ? DateTime.fromMillisecondsSinceEpoch((map['paid_at'] as num).toInt())
           : null,
       transactionId: map['transaction_id'] as int?,
+      settlementTransactionId: map['settlement_transaction_id'] as int?,
     );
   }
 }

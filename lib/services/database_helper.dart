@@ -45,7 +45,7 @@ class DatabaseHelper {
 
     return openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE transactions (
@@ -79,10 +79,15 @@ class DatabaseHelper {
         if (oldVersion < 3) {
           await _ensureCategoryColumn(db);
         }
+        if (oldVersion < 5) {
+          await _ensureSettlementColumn(db);
+          await _moveSettlementLinks(db);
+        }
       },
       onOpen: (db) async {
         await _ensureExtraTables(db);
         await _ensureCategoryColumn(db);
+        await _ensureSettlementColumn(db);
       },
     );
   }
@@ -105,7 +110,8 @@ class DatabaseHelper {
         created_at INTEGER NOT NULL,
         is_paid INTEGER NOT NULL DEFAULT 0,
         paid_at INTEGER,
-        transaction_id INTEGER
+        transaction_id INTEGER,
+        settlement_transaction_id INTEGER
       )
     ''');
 
@@ -125,6 +131,34 @@ class DatabaseHelper {
         "ALTER TABLE transactions ADD COLUMN category TEXT NOT NULL DEFAULT 'lainnya'",
       );
     }
+  }
+
+  Future<void> _ensureSettlementColumn(Database db) async {
+    final columns = await db.rawQuery('PRAGMA table_info(debts)');
+    if (!columns.any((c) => c['name'] == 'settlement_transaction_id')) {
+      await db.execute(
+        'ALTER TABLE debts ADD COLUMN settlement_transaction_id INTEGER',
+      );
+    }
+  }
+
+  /// Sampai skema v4, pelunasan menimpa `transaction_id`. Pindahkan tautan itu
+  /// ke kolomnya sendiri. Transaksi pelunasan dikenali dari arahnya (kebalikan
+  /// transaksi awal) ditambah keterangan bawaan atau waktu yang sama dengan
+  /// `paid_at`. Tautan awal yang sudah tertimpa tidak bisa dipulihkan.
+  Future<void> _moveSettlementLinks(Database db) async {
+    await db.execute('''
+      UPDATE debts
+      SET settlement_transaction_id = transaction_id, transaction_id = NULL
+      WHERE is_paid = 1 AND EXISTS (
+        SELECT 1 FROM transactions t
+        WHERE t.id = debts.transaction_id
+          AND t.type = CASE debts.debt_type
+                WHEN 'hutang' THEN 'expense' ELSE 'income' END
+          AND (t.description LIKE 'Pelunasan%'
+               OR ABS(t.transaction_at - debts.paid_at) < 60000)
+      )
+    ''');
   }
 
   Future<void> checkpointAndClose() async {
@@ -442,6 +476,51 @@ class DatabaseHelper {
   Future<int> insertDebt(DebtRecord debt) async {
     final db = await database;
     return db.insert('debts', debt.toMap());
+  }
+
+  /// Menyimpan transaksi beserta hutang/piutangnya; keduanya atau tidak sama
+  /// sekali.
+  Future<void> insertTransactionWithDebt(
+    CashTransaction tx,
+    DebtRecord debt,
+  ) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final txId = await txn.insert('transactions', tx.toMap());
+      await txn.insert('debts', debt.copyWith(transactionId: txId).toMap());
+    });
+  }
+
+  /// Menandai lunas, dengan [settlement] sebagai transaksi kas bila diberikan.
+  /// Status dibaca ulang di dalam transaksi database supaya ketukan ganda tidak
+  /// mencatat pelunasan dua kali.
+  Future<void> settleDebt(
+    int debtId, {
+    required DateTime paidAt,
+    CashTransaction? settlement,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final unpaid = await txn.query(
+        'debts',
+        where: 'id = ? AND is_paid = 0',
+        whereArgs: [debtId],
+      );
+      if (unpaid.isEmpty) return;
+      final settlementId = settlement == null
+          ? null
+          : await txn.insert('transactions', settlement.toMap());
+      await txn.update(
+        'debts',
+        {
+          'is_paid': 1,
+          'paid_at': paidAt.millisecondsSinceEpoch,
+          'settlement_transaction_id': settlementId,
+        },
+        where: 'id = ?',
+        whereArgs: [debtId],
+      );
+    });
   }
 
   Future<int> updateDebt(DebtRecord debt) async {
