@@ -115,4 +115,37 @@ void main() {
     expect(rows['belum']!['transaction_id'], 3);
     expect(await query('SELECT * FROM transactions'), hasLength(3));
   });
+
+  test('menghapus transaksi pelunasan mengembalikan status belum lunas',
+      () async {
+    await addPiutang();
+    await provider.markDebtPaid(provider.debts.single);
+    final settlement = provider.allTransactions
+        .firstWhere((t) => t.type == TransactionType.income);
+
+    await provider.deleteTransaction(settlement.id!);
+
+    expect(provider.debts.single.isPaid, isFalse);
+    expect(provider.debts.single.paidAt, isNull);
+  });
+
+  test('menghapus transaksi awal melepas tautan, catatan hutang tetap ada',
+      () async {
+    await addPiutang();
+
+    await provider.deleteTransaction(provider.allTransactions.single.id!);
+
+    expect(provider.debts.single.transactionId, isNull);
+    expect(provider.unpaidPiutangTotal, 50000);
+  });
+
+  test('mengubah nominal transaksi awal ikut mengubah hutang yang belum lunas',
+      () async {
+    await addPiutang();
+
+    await provider.updateTransaction(
+        provider.allTransactions.single.copyWith(amount: 5000));
+
+    expect(provider.unpaidPiutangTotal, 5000);
+  });
 }

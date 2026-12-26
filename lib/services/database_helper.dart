@@ -189,22 +189,48 @@ class DatabaseHelper {
     return db.insert('transactions', tx.toMap());
   }
 
+  /// Nominal hutang/piutang yang belum lunas mengikuti transaksi awalnya.
   Future<int> updateTransaction(CashTransaction tx) async {
     if (tx.id == null) {
       throw ArgumentError('Transaction id cannot be null for update');
     }
     final db = await database;
-    return db.update(
-      'transactions',
-      tx.toMap(),
-      where: 'id = ?',
-      whereArgs: [tx.id],
-    );
+    return db.transaction((txn) async {
+      final count = await txn.update(
+        'transactions',
+        tx.toMap(),
+        where: 'id = ?',
+        whereArgs: [tx.id],
+      );
+      await txn.update(
+        'debts',
+        {'amount': tx.amount},
+        where: 'transaction_id = ? AND is_paid = 0',
+        whereArgs: [tx.id],
+      );
+      return count;
+    });
   }
 
+  /// Menghapus transaksi pelunasan membuat hutangnya belum lunas lagi.
+  /// Menghapus transaksi awal hanya melepas tautan: catatan hutang tetap ada.
   Future<int> deleteTransaction(int id) async {
     final db = await database;
-    return db.delete('transactions', where: 'id = ?', whereArgs: [id]);
+    return db.transaction((txn) async {
+      await txn.update(
+        'debts',
+        {'transaction_id': null},
+        where: 'transaction_id = ?',
+        whereArgs: [id],
+      );
+      await txn.update(
+        'debts',
+        {'is_paid': 0, 'paid_at': null, 'settlement_transaction_id': null},
+        where: 'settlement_transaction_id = ?',
+        whereArgs: [id],
+      );
+      return txn.delete('transactions', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   Future<List<CashTransaction>> getTransactions({
