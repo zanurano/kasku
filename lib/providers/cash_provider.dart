@@ -109,6 +109,26 @@ class CashProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Dipanggil sekali saat aplikasi dibuka.
+  Future<void> start() async {
+    await loadAll();
+    await _rescheduleReminder();
+  }
+
+  /// Alarm Android hilang bila aplikasi dihentikan paksa atau datanya berasal
+  /// dari versi lama, jadi dipasang ulang dari setelan tersimpan.
+  Future<void> _rescheduleReminder() async {
+    if (!_reminderEnabled) return;
+    try {
+      await BackupReminderService.rescheduleDailyReminder(
+        hour: _reminderHour,
+        minute: _reminderMinute,
+      );
+    } catch (_) {
+      // Aplikasi tetap bisa dipakai tanpa pengingat.
+    }
+  }
+
   Future<void> loadProfile() async {
     final saved = await _db.getSetting('profile_name');
     if (saved != null && saved.trim().isNotEmpty) {
@@ -280,6 +300,12 @@ class CashProvider extends ChangeNotifier {
         await _db.setSetting('pin_enabled', 'true');
       }
       await loadAll();
+      // Setelan pengingat ikut dipulihkan; samakan alarm sistemnya.
+      await setReminder(
+        enabled: _reminderEnabled,
+        hour: _reminderHour,
+        minute: _reminderMinute,
+      );
     }
     return restored;
   }

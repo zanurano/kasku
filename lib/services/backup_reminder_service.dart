@@ -57,6 +57,15 @@ class BackupReminderService {
     if (!status.isGranted) {
       return false;
     }
+    return rescheduleDailyReminder(hour: hour, minute: minute);
+  }
+
+  /// Memasang alarm tanpa meminta izin notifikasi.
+  static Future<bool> rescheduleDailyReminder({
+    required int hour,
+    required int minute,
+  }) async {
+    if (!_isAndroid) return false;
     final ok = await _channel.invokeMethod<bool>('scheduleDailyReminder', {
       'hour': hour,
       'minute': minute,
